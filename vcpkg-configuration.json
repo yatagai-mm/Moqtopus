@@ -1,4 +1,5 @@
 {
+  "overlay-ports": ["vcpkg-overlays"],
   "default-registry": {
     "kind": "git",
     "baseline": "7fb558b02523aaa5f1f297e12d695962ce15fc92",
