@@ -75,10 +75,14 @@ public:
       Cursor cursor{chunks[0]};
       run(cursor, fin);
       if (!closed_ && cursor.remaining() != 0) {
+        reserve_fragmented_object(cursor.remaining());
         stash_.assign(cursor.bytes.data + cursor.offset, cursor.bytes.data + cursor.bytes.size);
       }
       enforce_pending_buffer_limit();
       return;
+    }
+    if (count == 1 && chunks[0].size > stash_.capacity() - stash_.size() && chunks[0].size < payload_missing_) {
+      reserve_fragmented_object(stash_.size());
     }
     for (size_t index = 0; index < count; ++index) {
       stash_.insert(stash_.end(), chunks[index].begin(), chunks[index].end());
@@ -122,6 +126,15 @@ public:
   }
 
 private:
+  void reserve_fragmented_object(size_t received) {
+    // The wire length is untrusted. Never speculate beyond 7x the received
+    // prefix or 1 MiB of extra space. Larger Objects still grow normally.
+    constexpr size_t limit = 1024 * 1024;
+    if (payload_missing_ && payload_missing_ <= limit && payload_missing_ <= 7 * std::min(received, limit) &&
+        payload_missing_ <= stash_.max_size() - received)
+      stash_.reserve(received + static_cast<size_t>(payload_missing_));
+  }
+
   void run(Cursor &cursor, bool fin) {
     if (!header_done_) {
       const size_t mark = cursor.offset;
@@ -226,6 +239,7 @@ private:
   }
 
   Parse parse_object(Cursor &cursor) {
+    payload_missing_ = 0;
     if (cursor.remaining() == 0) {
       return Parse::NeedMoreData;
     }
@@ -261,6 +275,7 @@ private:
       }
       object_status = status_code;
     } else if (!cursor.read_view(payload_length, payload)) {
+      payload_missing_ = payload_length - cursor.remaining();
       return Parse::NeedMoreData;
     }
 
@@ -321,6 +336,7 @@ private:
   std::shared_ptr<StreamContext> stream_;
   std::mutex mutex_;
   ByteBuffer stash_;
+  uint64_t payload_missing_ = 0;
   std::shared_ptr<ReceiveRoute> route_;
   bool header_done_ = false;
   bool closed_ = false;

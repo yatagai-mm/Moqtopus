@@ -396,6 +396,46 @@ void subgroup_object_timeout_tests() {
   assert(plane.detach_subscription(3) == 1);
 }
 
+void subgroup_reserve_tests() {
+  std::unique_ptr<Subscriber> session = Subscriber::connect({});
+  setup();
+  auto handler = std::make_shared<Handler>();
+  auto pending = session->subscribe({{"test"}, "track", {}}, handler);
+  fake::connection->streams.back()->receive(encode_subscribe_ok(7, {}, {}));
+  assert(pending.get().track_alias == 7);
+
+  fake::Stream &stream = fake::connection->peer_stream(true);
+  ByteBuffer header;
+  encode_subgroup_header(header, 7, 1, 0, kDefaultPublisherPriority);
+  stream.receive(header);
+  // Exercise a payload that fits the reservation and one that has to grow normally.
+  for (size_t size : {144302u, 2u * 1024 * 1024}) {
+    ByteBuffer payload(size, 42);
+    ByteBuffer wire;
+    encode_subgroup_object(wire, 0, {}, {}, payload);
+    stream.receive({wire.begin(), wire.begin() + 32768});
+    stream.receive({wire.begin() + 32768, wire.begin() + 65536});
+    stream.receive({wire.begin() + 65536, wire.end()});
+    assert(!handler->payloads.empty() && handler->payloads.back() == payload);
+  }
+  assert(handler->ids == (std::vector<ObjectId>{0, 1}));
+  stream.receive({}, true);
+
+  // A peer-controlled length must not cause an unbounded reserve.
+  fake::Stream &truncated = fake::connection->peer_stream(true);
+  header.clear();
+  encode_subgroup_header(header, 7, 2, 0, kDefaultPublisherPriority);
+  truncated.receive(header);
+  ByteBuffer incomplete{0, 0};
+  write_varint(incomplete, UINT64_MAX);
+  truncated.receive(incomplete);
+  truncated.receive({1, 2, 3});
+  assert(session->state().phase == SessionPhase::Ready);
+  truncated.receive({}, true);
+  assert(fake::connection->close_code == SessionCloseErrorCode::ProtocolViolation);
+  assert(handler->ids.size() == 2);
+}
+
 void publisher_tests() {
   std::unique_ptr<Publisher> session = Publisher::connect({});
   session->register_track({{"test"}, "track", {}});
@@ -705,6 +745,7 @@ int main() {
   track_properties_tests();
   object_delivery_timeout_options_tests();
   subgroup_object_timeout_tests();
+  subgroup_reserve_tests();
   publisher_tests();
   setup_buffering_tests();
   edge_tests();
