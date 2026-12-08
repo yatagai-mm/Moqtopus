@@ -170,6 +170,48 @@ void subscriber_tests() {
   session->close();
 }
 
+void fragmented_payload_tests() {
+  auto session = Subscriber::connect({});
+  setup();
+  auto handler = std::make_shared<Handler>();
+  auto pending = session->subscribe({{"test"}, "track", {}}, handler);
+  fake::Stream &request = *fake::connection->streams.back();
+  auto &stream = fake::connection->peer_stream(true);
+  ByteBuffer payload(144302);
+  for (size_t i = 0; i < payload.size(); ++i)
+    payload[i] = static_cast<uint8_t>(i);
+  ByteBuffer wire;
+  encode_subgroup_header(wire, 7, 1, 0, kDefaultPublisherPriority);
+  encode_subgroup_object(wire, 0, ByteBuffer{1, 2}, {}, payload);
+  // Start parked. Establish the route with an incomplete Object in the stash.
+  stream.receive({wire.begin(), wire.begin() + 1024});
+  request.receive(encode_subscribe_ok(7, {}, {}));
+  assert(pending.get().track_alias == 7);
+  stream.receive({wire.begin() + 1024, wire.begin() + 32768});
+  stream.receive({wire.begin() + 32768, wire.end() - 3});
+  assert(handler->ids.empty());
+  // Finish one Object, deliver another, then start a third in the same event.
+  ByteBuffer tail(wire.end() - 3, wire.end());
+  encode_subgroup_object(tail, 1, {}, {}, ByteBuffer{42});
+  encode_subgroup_object(tail, 0, {}, {}, payload);
+  stream.receive({tail.begin(), tail.begin() + 100});
+  assert(handler->ids == (std::vector<ObjectId>{0, 2}));
+  stream.receive({tail.begin() + 100, tail.end()}, true);
+  assert(handler->ids == (std::vector<ObjectId>{0, 2, 3}));
+  assert(handler->payloads == (std::vector<ByteBuffer>{payload, {42}, payload}));
+
+  // A short FIN must be diagnosed even while waiting for a known payload length.
+  fake::Stream &truncated = fake::connection->peer_stream(true);
+  ByteBuffer header;
+  encode_subgroup_header(header, 7, 2, 0, kDefaultPublisherPriority);
+  encode_subgroup_object(header, 0, {}, {}, payload);
+  header.resize(1024);
+  truncated.receive(header);
+  truncated.receive({1, 2, 3}, true);
+  assert(fake::connection->close_code == SessionCloseErrorCode::ProtocolViolation);
+  assert(handler->ids.size() == 3);
+}
+
 void track_properties_tests() {
   assert(encode_track_properties({}).empty());
   TrackProperties properties;
@@ -702,6 +744,7 @@ void lifetime_tests() {
 int main() {
   codec_tests();
   subscriber_tests();
+  fragmented_payload_tests();
   track_properties_tests();
   object_delivery_timeout_options_tests();
   subgroup_object_timeout_tests();

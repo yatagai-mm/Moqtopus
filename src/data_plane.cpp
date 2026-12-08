@@ -71,6 +71,7 @@ public:
     if (closed_) {
       return;
     }
+    const size_t previous = stash_.size();
     if (stash_.empty() && count == 1) { // fast path: zero copy
       Cursor cursor{chunks[0]};
       run(cursor, fin);
@@ -82,6 +83,13 @@ public:
     }
     for (size_t index = 0; index < count; ++index) {
       stash_.insert(stash_.end(), chunks[index].begin(), chunks[index].end());
+    }
+    // A known-length payload cannot yield another Object until it is complete.
+    // Reparse once at completion to rebuild views after any buffer relocation.
+    const size_t added = stash_.size() - previous;
+    if (added < payload_missing_ && !fin) {
+      payload_missing_ -= added;
+      return;
     }
     Cursor cursor{stash_};
     run(cursor, fin);
@@ -226,6 +234,7 @@ private:
   }
 
   Parse parse_object(Cursor &cursor) {
+    payload_missing_ = 0;
     if (cursor.remaining() == 0) {
       return Parse::NeedMoreData;
     }
@@ -261,6 +270,7 @@ private:
       }
       object_status = status_code;
     } else if (!cursor.read_view(payload_length, payload)) {
+      payload_missing_ = payload_length - cursor.remaining();
       return Parse::NeedMoreData;
     }
 
@@ -321,6 +331,7 @@ private:
   std::shared_ptr<StreamContext> stream_;
   std::mutex mutex_;
   ByteBuffer stash_;
+  uint64_t payload_missing_ = 0;
   std::shared_ptr<ReceiveRoute> route_;
   bool header_done_ = false;
   bool closed_ = false;
