@@ -1,0 +1,26 @@
+--- a/src/bin/CMakeLists.txt
++++ b/src/bin/CMakeLists.txt
+@@ -14,3 +14,9 @@
+     add_library(msquic::msquic ALIAS msquic)
+     target_include_directories(msquic PUBLIC $<INSTALL_INTERFACE:include>)
++    # msquichelper.h includes quic_platform.h, which needs a platform selector.
++    if(APPLE)
++        target_compile_definitions(msquic INTERFACE CX_PLATFORM_DARWIN=1)
++    elseif(NOT WIN32)
++        target_compile_definitions(msquic INTERFACE CX_PLATFORM_LINUX=1)
++    endif()
+     target_link_libraries(msquic PRIVATE core msquic_platform inc warnings logging base_link main_binary_link_args)
+@@ -276,4 +282,4 @@
+ if(BUILD_SHARED_LIBS)
+-    install(TARGETS msquic msquic_platform inc logging_inc warnings main_binary_link_args ${OTHER_TARGETS}
++    install(TARGETS msquic
+         EXPORT msquic
+         RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+--- a/src/bin/msquic-config.cmake.in
++++ b/src/bin/msquic-config.cmake.in
+@@ -7,5 +7,2 @@
+     add_library(msquic ALIAS msquic::msquic)
+ endif()
+-if(NOT TARGET msquic_platform)
+-    add_library(msquic_platform ALIAS msquic::platform)
+-endif()
