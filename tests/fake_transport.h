@@ -6,6 +6,8 @@ namespace fake {
 struct Stream {
   moq::ByteBuffer sent;
   bool fin = false;
+  std::vector<QUIC_BUFFER> provided;
+  bool fail_provide = false;
   std::vector<std::pair<QUIC_STREAM_SHUTDOWN_FLAGS, uint64_t>> shutdowns;
   std::function<void(QUIC_STREAM_EVENT *)> event;
   void receive(const moq::ByteBuffer &bytes, bool fin = false);

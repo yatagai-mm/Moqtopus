@@ -23,6 +23,11 @@ struct MsQuicClientConfig {
   uint16_t peer_unidirectional_stream_count = 1024;
   // Optional per-connection receive window size. Inherit MsQuic's default if not set.
   std::optional<uint32_t> connection_receive_window;
+  // Initial flow control credit per peer-initiated unidirectional stream, in bytes.
+  // MsQuic requires a power of two covering its initial 4 KiB receive buffer.
+  uint32_t unidirectional_stream_receive_window = 2 * 1024 * 1024;
+  // Preferred size in bytes of each application-owned receive block.
+  uint32_t stream_receive_buffer_size = 2 * 1024 * 1024;
 };
 
 } // namespace moq

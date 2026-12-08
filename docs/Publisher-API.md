@@ -118,6 +118,9 @@ The `std::unique_ptr` returned by `connect()` calls this automatically when dest
 
 ## Configuration and object fields
 
+The publisher uses the same [receive window and buffer settings](Subscriber-API.md#configuration-and-request-parameters)
+as the subscriber. Both default to 2 MiB per incoming unidirectional stream.
+
 | Type | Usage |
 | --- | --- |
 | [MsQuicClientConfig][client-config] | Set `host` and `port`. Defaults are `path = "/"`, an idle timeout of 30 seconds, and `disable_certificate_validation = true`. An empty `authority` uses `host:port`. The ALPN is fixed to `moqt-18`. |
