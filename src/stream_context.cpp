@@ -5,6 +5,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <new>
 #include <utility>
@@ -23,13 +24,37 @@ bool StreamContext::start_peer_receive() {
   return provide_receive_buffer(block_size_);
 }
 
+struct StreamContext::ReceiveSlot {
+  explicit ReceiveSlot(uint32_t length) : storage(new uint8_t[length]) {}
+  std::unique_ptr<uint8_t[]> storage;
+  std::atomic<bool> in_use{false};
+};
+
+std::shared_ptr<uint8_t[]> StreamContext::acquire_receive_storage(uint32_t length) {
+  if (length == block_size_) {
+    for (size_t i = 0; i < receive_ring_.size(); ++i) {
+      auto &slot = receive_ring_[next_receive_slot_];
+      next_receive_slot_ = (next_receive_slot_ + 1) % receive_ring_.size();
+      if (!slot)
+        slot = std::make_shared<ReceiveSlot>(length);
+      if (slot->in_use.exchange(true, std::memory_order_acquire))
+        continue;
+      // MsQuic's outstanding range and all parser views share this lease.
+      // A parked subgroup can release its last view on another stream's thread.
+      return {slot->storage.get(), [slot](uint8_t *) { slot->in_use.store(false, std::memory_order_release); }};
+    }
+  }
+  // Both slots may be pinned by one large object, or MsQuic may need a larger range.
+  return std::shared_ptr<uint8_t[]>(new uint8_t[length]);
+}
+
 bool StreamContext::provide_receive_buffer(uint64_t minimum) {
   // An out-of-order frame may require more space than one preferred block.
   const uint64_t size = std::max<uint64_t>(minimum, block_size_);
   if (size <= std::numeric_limits<uint32_t>::max()) {
     try {
       const auto length = static_cast<uint32_t>(size);
-      receive_blocks_.push_back({std::shared_ptr<uint8_t[]>(new uint8_t[length]), length, length});
+      receive_blocks_.push_back({acquire_receive_storage(length), length, length});
       QUIC_BUFFER buffer{length, receive_blocks_.back().storage.get()};
       if (QUIC_SUCCEEDED(adapter_.api_->StreamProvideReceiveBuffers(handle_, 1, &buffer))) {
         available_ += length;
@@ -69,7 +94,9 @@ void StreamContext::consume_receive_buffers(uint64_t bytes, bool fin) {
     bytes -= front.remaining;
     receive_blocks_.pop_front();
   }
-  if (!fin && available_ <= block_size_ / 4)
+  if (fin)
+    receive_ring_ = {};
+  else if (available_ <= block_size_ / 4)
     provide_receive_buffer(block_size_);
 }
 
@@ -165,6 +192,7 @@ QUIC_STATUS QUIC_API StreamContext::stream_callback(HQUIC stream, void *context,
       self->handle_ = nullptr;
     }
     self->receive_blocks_.clear();
+    self->receive_ring_ = {};
     self->sink_.reset(); // break the StreamContext <-> sink ownership cycle
     if (sink) {
       sink->on_stream_closed();

@@ -86,6 +86,64 @@ void receive_buffer_tests() {
          (QUIC_STREAM_SHUTDOWN_FLAG_ABORT_RECEIVE | QUIC_STREAM_SHUTDOWN_FLAG_INLINE));
 }
 
+void receive_ring_tests() {
+  constexpr uint32_t length = 16 * 1024;
+  constexpr uint32_t quarter = length / 4;
+  MsQuicClientConfig config;
+  config.stream_receive_buffer_size = length;
+  MsQuicTransportAdapter adapter(config, {});
+  auto context = adapter.open_stream(true);
+  assert(context->start_peer_receive());
+  auto &stream = *fake::connection->streams.back();
+
+  // Simulate an incomplete object that still refers to A after MsQuic has
+  // delivered the whole block. Pin the range from inside the receive callback.
+  struct PinFirst : StreamSink {
+    explicit PinFirst(StreamContext &context) : context(context) {}
+    void on_receive(const BytesView *chunks, size_t count, bool) override {
+      if (!pinned && count) {
+        first = context.receive_owner(chunks[0]);
+        assert(first);
+        pinned = true;
+      }
+    }
+    StreamContext &context;
+    std::shared_ptr<const uint8_t[]> first;
+    bool pinned = false;
+  };
+  auto sink = std::make_shared<PinFirst>(*context);
+  context->set_sink(sink);
+
+  auto *a = stream.provided.at(0).Buffer;
+  std::fill_n(a, length, 11);
+  stream.receive_buffers({{3 * quarter, a}}, false);
+  auto *b = stream.provided.at(1).Buffer;
+  assert(b != a);
+  std::fill_n(b, length, 22);
+  stream.receive_buffers({{quarter, a + 3 * quarter}, {3 * quarter, b}}, false);
+
+  // A is retired but pinned, B is partially accepted. Supply temporary space.
+  auto *temporary = stream.provided.at(2).Buffer;
+  assert(temporary != a && temporary != b);
+  std::fill_n(temporary, length, 33);
+  assert(std::all_of(sink->first.get(), sink->first.get() + length, [](uint8_t v) { return v == 11; }));
+  sink->first.reset();
+  stream.receive_buffers({{quarter, b + 3 * quarter}, {3 * quarter, temporary}}, false);
+
+  // The next submissions reuse A, B, A, B including across chunked indications.
+  auto *tail = temporary;
+  for (size_t i = 0; i < 8; ++i) {
+    auto *current = stream.provided.at(3 + i).Buffer;
+    assert(current == (i % 2 == 0 ? a : b));
+    stream.receive_buffers({{quarter, tail + 3 * quarter}, {3 * quarter, current}}, false);
+    tail = current;
+  }
+  const auto submissions = stream.provided.size();
+  auto *last = stream.provided.back().Buffer;
+  stream.receive_buffers({{quarter, tail + 3 * quarter}, {length, last}}, true);
+  assert(stream.provided.size() == submissions);
+}
+
 void codec_tests() {
   for (const uint64_t type : {0x10, 0x15, 0x18, 0x1d, 0x30, 0x35, 0x38, 0x3d,
                               0x50, 0x55, 0x58, 0x5d, 0x70, 0x75, 0x78, 0x7d}) {
@@ -921,6 +979,7 @@ void lifetime_tests() {
 
 int main() {
   receive_buffer_tests();
+  receive_ring_tests();
   codec_tests();
   subscriber_tests();
   fragmented_payload_tests();
