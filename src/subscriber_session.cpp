@@ -214,6 +214,12 @@ void Subscriber::handle_data_stream(uint64_t type, const std::shared_ptr<StreamC
   data_plane_->start_subgroup_stream(stream, std::move(prefix), fin);
 }
 
+bool Subscriber::start_subgroup_receive(const std::shared_ptr<StreamContext> &stream, const BytesView *chunks,
+                                        size_t count, bool fin) {
+  data_plane_->start_subgroup_stream(stream, chunks, count, fin);
+  return true;
+}
+
 std::future<Subscription> Subscriber::subscribe(SubscribeRequest request, std::shared_ptr<ObjectHandler> handler) {
   const std::unique_lock<std::recursive_mutex> lock = lock_session();
   std::shared_ptr<std::promise<Subscription>> promise = std::make_shared<std::promise<Subscription>>();

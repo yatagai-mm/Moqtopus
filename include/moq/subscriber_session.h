@@ -55,6 +55,8 @@ private:
   Subscriber(MsQuicClientConfig msquic_config, SubscriberConfig subscriber_config);
   void handle_data_stream(uint64_t type, const std::shared_ptr<StreamContext> &stream, ByteBuffer prefix,
                           bool fin) override;
+  bool start_subgroup_receive(const std::shared_ptr<StreamContext> &stream, const BytesView *chunks, size_t count,
+                              bool fin) override;
   void handle_peer_request(const ControlMessage &message, const std::shared_ptr<StreamContext> &stream,
                            ByteBuffer leftover, bool fin) override;
   void stop_subscription_now(RequestId request_id, std::string reason, uint64_t stream_error_code = 0);

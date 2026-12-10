@@ -50,6 +50,10 @@ protected:
 
   virtual void handle_data_stream(uint64_t type, const std::shared_ptr<StreamContext> &stream, ByteBuffer prefix,
                                   bool fin) = 0;
+  // A ready session can bind a subgroup sink directly to the original receive buffers.
+  virtual bool start_subgroup_receive(const std::shared_ptr<StreamContext> &, const BytesView *, size_t, bool) {
+    return false;
+  }
   virtual void handle_peer_request(const ControlMessage &message, const std::shared_ptr<StreamContext> &stream,
                                    ByteBuffer leftover, bool fin) = 0;
   virtual void on_datagram(BytesView) {}

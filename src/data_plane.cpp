@@ -1,6 +1,6 @@
 #include "data_plane.h"
 
-#include "codec/codec_internal.h"
+#include "subgroup_input.h"
 
 #include <algorithm>
 #include <iterator>
@@ -44,7 +44,8 @@ static bool is_valid_object_status(uint64_t status) {
 using Parse = DecodeStatus;
 
 // object properties: varint length + opaque bytes
-static Parse read_properties(Cursor &cursor, bool require_non_empty, BytesView &properties) {
+template <typename Reader>
+static Parse read_properties(Reader &cursor, bool require_non_empty, BytesView &properties) {
   uint64_t length = 0;
   if (!cursor.read_varint(length)) {
     return Parse::NeedMoreData;
@@ -55,56 +56,63 @@ static Parse read_properties(Cursor &cursor, bool require_non_empty, BytesView &
   return cursor.read_view(length, properties) ? Parse::Done : Parse::NeedMoreData;
 }
 
-// Hot-path sink for one subgroup data stream. The header is parsed once and the
-// route/flags are frozen; each subsequent receive is parsed in place over the
-// QUIC buffers and objects are delivered as views. Only bytes of an object that
-// straddles a receive boundary are copied (into stash_).
+// One parser and one route per subgroup stream.
 class SubgroupReceiver final : public StreamSink,
                                public PendingSubgroupStream,
                                public std::enable_shared_from_this<SubgroupReceiver> {
 public:
-  SubgroupReceiver(DataPlane &plane, std::shared_ptr<StreamContext> stream, ByteBuffer prefix)
-      : plane_(plane), stream_(std::move(stream)), stash_(std::move(prefix)) {}
+  SubgroupReceiver(DataPlane &plane, std::shared_ptr<StreamContext> stream)
+      : plane_(plane), stream_(std::move(stream)) {}
 
   void on_receive(const BytesView *chunks, size_t count, bool fin) override {
     const std::lock_guard<std::mutex> lock(mutex_);
-    if (closed_) {
+    if (closed_)
       return;
-    }
-    const size_t previous = stash_.size();
-    if (stash_.empty() && count == 1) { // fast path: zero copy
+    if (pending_.size() == 0 && count == 1) {
       Cursor cursor{chunks[0]};
-      run(cursor, fin);
-      if (!closed_ && cursor.remaining() != 0) {
-        reserve_fragmented_object(cursor.remaining());
-        stash_.assign(cursor.bytes.data + cursor.offset, cursor.bytes.data + cursor.bytes.size);
-      }
-      enforce_pending_buffer_limit();
-      return;
-    }
-    if (count == 1 && chunks[0].size > stash_.capacity() - stash_.size() && chunks[0].size < payload_missing_) {
-      reserve_fragmented_object(stash_.size());
-    }
-    for (size_t index = 0; index < count; ++index) {
-      stash_.insert(stash_.end(), chunks[index].begin(), chunks[index].end());
-    }
-    // A known-length payload cannot yield another Object until it is complete.
-    // Reparse once at completion to rebuild views after any buffer relocation.
-    const size_t added = stash_.size() - previous;
-    if (added < payload_missing_ && !fin) {
-      payload_missing_ -= added;
-      return;
-    }
-    Cursor cursor{stash_};
-    run(cursor, fin);
-    if (!closed_) {
-      stash_.erase(stash_.begin(), stash_.begin() + static_cast<std::ptrdiff_t>(cursor.offset));
-      enforce_pending_buffer_limit();
+      size_t consumed = run(cursor, fin);
+      if (!closed_ && consumed < chunks[0].size)
+        retain({chunks[0].data + consumed, chunks[0].size - consumed});
     } else {
-      stash_.clear();
+      size_t previous = pending_.size();
+      for (size_t i = 0; i < count; ++i)
+        retain(chunks[i]);
+      size_t added = pending_.size() - previous;
+      if (!fin && added < payload_missing_)
+        payload_missing_ -= added;
+      else
+        parse_pending(fin);
     }
+    enforce_pending_buffer_limit();
   }
 
+  // The session may replay a pre-SETUP prefix on a different stream's thread.
+  // Transfer its storage without consulting the transport's receive-block list.
+  void replay(ByteBuffer prefix, bool fin) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    pending_.append_owned(std::move(prefix));
+    parse_pending(fin);
+    enforce_pending_buffer_limit();
+  }
+
+private:
+  void retain(BytesView bytes) {
+    pending_.append(bytes, stream_->receive_owner(bytes), payload_missing_);
+  }
+
+  void parse_pending(bool fin) {
+    size_t consumed;
+    if (pending_.fragments().size() <= 1) {
+      Cursor cursor{pending_.size() ? pending_.fragments().front().bytes : BytesView{}};
+      consumed = run(cursor, fin);
+    } else {
+      SubgroupCursor cursor{pending_};
+      consumed = run(cursor, fin);
+    }
+    pending_.consume(closed_ ? pending_.size() : consumed);
+  }
+
+public:
   void on_peer_send_aborted(uint64_t) override {
     const std::lock_guard<std::mutex> lock(mutex_);
     if (waiting_for_route_) {
@@ -112,7 +120,7 @@ public:
     }
     closed_ = true;
     waiting_for_route_ = false;
-    stash_.clear();
+    pending_.consume(pending_.size());
   }
 
   void establish(std::shared_ptr<ReceiveRoute> route) override {
@@ -121,70 +129,48 @@ public:
       return;
     }
     spdlog::debug("resuming early subgroup stream {} for alias={} request={} with {} buffered bytes", stream_->id(),
-                  alias_, route->request_id, stash_.size());
+                  alias_, route->request_id, pending_.size());
     route_ = std::move(route);
     waiting_for_route_ = false;
-    Cursor cursor{stash_};
-    run(cursor, fin_while_pending_);
-    if (closed_) {
-      stash_.clear();
-    } else {
-      stash_.erase(stash_.begin(), stash_.begin() + static_cast<std::ptrdiff_t>(cursor.offset));
-    }
+    parse_pending(fin_while_pending_);
   }
 
 private:
-  void reserve_fragmented_object(size_t received) {
-    // The wire length is untrusted. Never speculate beyond 7x the received
-    // prefix or 1 MiB of extra space. Larger Objects still grow normally.
-    constexpr size_t limit = 1024 * 1024;
-    if (payload_missing_ && payload_missing_ <= limit && payload_missing_ <= 7 * std::min(received, limit) &&
-        payload_missing_ <= stash_.max_size() - received)
-      stash_.reserve(received + static_cast<size_t>(payload_missing_));
-  }
+  static void begin_object(Cursor &) {}
+  static void begin_object(SubgroupCursor &cursor) { cursor.begin_object(); }
 
-  void run(Cursor &cursor, bool fin) {
+  template <typename Reader> size_t run(Reader &cursor, bool fin) {
+    const size_t total = cursor.remaining();
     if (!header_done_) {
-      const size_t mark = cursor.offset;
       const Parse header = parse_header(cursor);
-      if (header == Parse::Error || closed_) {
-        return;
-      }
-      if (header == Parse::NeedMoreData) {
-        cursor.offset = mark;
-        if (fin) {
+      if (header != Parse::Done || closed_) {
+        if (header == Parse::NeedMoreData && fin)
           fail("SUBGROUP_HEADER ended mid-header");
-        }
-        return;
+        return 0;
       }
     }
     if (waiting_for_route_) {
       fin_while_pending_ = fin_while_pending_ || fin;
-      return;
+      return total - cursor.remaining();
     }
-    while (!closed_) {
-      const size_t mark = cursor.offset;
-      const Parse object = parse_object(cursor);
-      if (object == Parse::Error) {
-        return;
-      }
-      if (object == Parse::NeedMoreData) {
-        cursor.offset = mark;
-        if (fin && cursor.remaining() != 0) {
+    while (!closed_ && cursor.remaining()) {
+      const size_t before = cursor.remaining();
+      begin_object(cursor);
+      if (parse_object(cursor) != Parse::Done) {
+        if (!closed_ && fin)
           fail("subgroup stream ended mid-object");
-        }
-        break;
+        return total - before;
       }
     }
     if (fin && !closed_) {
       closed_ = true;
-      if (route_ && end_of_group_on_fin_ && last_object_id_) {
+      if (route_ && end_of_group_on_fin_ && last_object_id_)
         route_->final_object_in_group[group_id_] = *last_object_id_;
-      }
     }
+    return total - cursor.remaining();
   }
 
-  Parse parse_header(Cursor &cursor) {
+  template <typename Reader> Parse parse_header(Reader &cursor) {
     uint64_t type = 0;
     uint64_t alias = 0;
     if (!cursor.read_varint(type)) {
@@ -246,7 +232,7 @@ private:
     return Parse::Done;
   }
 
-  Parse parse_object(Cursor &cursor) {
+  template <typename Reader> Parse parse_object(Reader &cursor) {
     payload_missing_ = 0;
     if (cursor.remaining() == 0) {
       return Parse::NeedMoreData;
@@ -323,7 +309,7 @@ private:
   }
 
   void enforce_pending_buffer_limit() {
-    if (waiting_for_route_ && stash_.size() > plane_.max_buffered_subgroup_bytes_per_stream()) {
+    if (waiting_for_route_ && pending_.size() > plane_.max_buffered_subgroup_bytes_per_stream()) {
       spdlog::warn("abandoning early subgroup stream {} for alias={}: buffered bytes exceeded {}", stream_->id(),
                    alias_, plane_.max_buffered_subgroup_bytes_per_stream());
       abandon();
@@ -337,13 +323,13 @@ private:
     stream_->abort_receive(0);
     closed_ = true;
     waiting_for_route_ = false;
-    stash_.clear();
+    pending_.consume(pending_.size());
   }
 
   DataPlane &plane_;
   std::shared_ptr<StreamContext> stream_;
   std::mutex mutex_;
-  ByteBuffer stash_;
+  SubgroupInput pending_;
   uint64_t payload_missing_ = 0;
   std::shared_ptr<ReceiveRoute> route_;
   bool header_done_ = false;
@@ -448,9 +434,16 @@ void DataPlane::discard_pending_subgroup(TrackAlias alias, const PendingSubgroup
 void DataPlane::on_datagram(BytesView datagram) { deliver_datagram(datagram, true); }
 
 void DataPlane::start_subgroup_stream(const std::shared_ptr<StreamContext> &stream, ByteBuffer prefix, bool fin) {
-  std::shared_ptr<SubgroupReceiver> receiver = std::make_shared<SubgroupReceiver>(*this, stream, std::move(prefix));
-  stream->set_sink(receiver);            // swap StreamContext's StreamSink from PeerStreamGate to SubgroupReceiver
-  receiver->on_receive(nullptr, 0, fin); // parse the prefix the gate buffered
+  auto receiver = std::make_shared<SubgroupReceiver>(*this, stream);
+  stream->set_sink(receiver);
+  receiver->replay(std::move(prefix), fin);
+}
+
+void DataPlane::start_subgroup_stream(const std::shared_ptr<StreamContext> &stream, const BytesView *chunks,
+                                      size_t count, bool fin) {
+  auto receiver = std::make_shared<SubgroupReceiver>(*this, stream);
+  stream->set_sink(receiver);
+  receiver->on_receive(chunks, count, fin);
 }
 
 void DataPlane::deliver_datagram(BytesView bytes, bool allow_buffer) {

@@ -10,6 +10,7 @@ struct Stream {
   bool fail_provide = false;
   std::vector<std::pair<QUIC_STREAM_SHUTDOWN_FLAGS, uint64_t>> shutdowns;
   std::function<void(QUIC_STREAM_EVENT *)> event;
+  void receive_buffers(const std::vector<QUIC_BUFFER> &chunks, bool fin);
   void receive(const moq::ByteBuffer &bytes, bool fin = false);
 };
 struct Connection {

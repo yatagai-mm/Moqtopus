@@ -59,23 +59,13 @@ void receive_buffer_tests() {
   };
   auto sink = std::make_shared<Sink>();
   uni->set_sink(sink);
-  auto receive = [&](std::vector<QUIC_BUFFER> chunks, bool fin) {
-    QUIC_STREAM_EVENT event{};
-    event.Type = QUIC_STREAM_EVENT_RECEIVE;
-    event.RECEIVE.Buffers = chunks.data();
-    event.RECEIVE.BufferCount = static_cast<uint32_t>(chunks.size());
-    event.RECEIVE.Flags = fin ? QUIC_RECEIVE_FLAG_FIN : QUIC_RECEIVE_FLAG_NONE;
-    for (auto &chunk : chunks)
-      event.RECEIVE.TotalBufferLength += chunk.Length;
-    stream.event(&event);
-  };
   uint8_t *first = stream.provided.front().Buffer;
   std::fill_n(first, 16384, 11);
-  receive({{12288, first}}, false);
+  stream.receive_buffers({{12288, first}}, false);
   assert(stream.provided.size() == 2);
   uint8_t *second = stream.provided.back().Buffer;
   std::fill_n(second, 16384, 22);
-  receive({{4096, first + 12288}, {16384, second}}, true);
+  stream.receive_buffers({{4096, first + 12288}, {16384, second}}, true);
   assert(stream.provided.size() == 2); // No extra allocation on FIN.
   ByteBuffer expected(16384, 11);
   expected.resize(32768, 22);
@@ -507,6 +497,85 @@ void subgroup_object_timeout_tests() {
   assert(plane.detach_subscription(3) == 1);
 }
 
+// Drive the real subscriber and stream callback with slices of the exact blocks
+// supplied to MsQuic. Validate views while the application's callback is active.
+void owned_subgroup_test(uint32_t block_size, size_t event_size, size_t payload_size, bool early) {
+  MsQuicClientConfig config;
+  config.stream_receive_buffer_size = block_size;
+  auto session = Subscriber::connect(config);
+  setup();
+  struct Verify : Handler {
+    std::function<void(const Object &)> check;
+    void on_object(const Object &object) override { check(object); }
+  };
+  auto handler = std::make_shared<Verify>();
+  auto subscription = session->subscribe({{"test"}, "track", {}}, handler);
+  auto &request = *fake::connection->streams.back();
+  if (!early)
+    request.receive(encode_subscribe_ok(7, {}, {}));
+
+  auto context = fake::connection->adapter->open_stream(true);
+  auto &stream = *fake::connection->streams.back();
+  assert(context->start_peer_receive());
+  fake::connection->callbacks.peer_stream_started(context);
+
+  ByteBuffer wire;
+  encode_subgroup_header(wire, 7, 12345, 0, kDefaultPublisherPriority);
+  ByteBuffer properties(131, 91);
+  ByteBuffer payload(payload_size);
+  for (size_t i = 0; i < payload.size(); ++i)
+    payload[i] = static_cast<uint8_t>(i * 13);
+  std::vector<size_t> property_offsets, payload_offsets;
+  for (int i = 0; i < 3; ++i) {
+    encode_subgroup_object(wire, 0, properties, {}, payload);
+    payload_offsets.push_back(wire.size() - payload.size());
+    ByteBuffer length;
+    write_varint(length, payload.size());
+    property_offsets.push_back(payload_offsets.back() - length.size() - properties.size());
+  }
+  size_t delivered = 0;
+  auto check_field = [&](BytesView field, size_t offset, const ByteBuffer &expected) {
+    assert(field.size == expected.size() && std::equal(field.begin(), field.end(), expected.begin()));
+    if (offset % block_size + field.size <= block_size)
+      assert(field.data == stream.provided.at(offset / block_size).Buffer + offset % block_size);
+  };
+  handler->check = [&](const Object &object) {
+    assert(object.object_id == delivered);
+    check_field(object.properties, property_offsets.at(delivered), properties);
+    check_field(object.payload, payload_offsets.at(delivered), payload);
+    ++delivered;
+  };
+
+  size_t offset = 0;
+  while (offset < wire.size()) {
+    const size_t end = offset + std::min(event_size, wire.size() - offset);
+    std::vector<QUIC_BUFFER> chunks;
+    while (offset < end) {
+      const size_t index = offset / block_size;
+      if (index == stream.provided.size()) {
+        QUIC_STREAM_EVENT needed{};
+        needed.Type = QUIC_STREAM_EVENT_RECEIVE_BUFFER_NEEDED;
+        needed.RECEIVE_BUFFER_NEEDED.BufferLengthNeeded = block_size;
+        stream.event(&needed);
+      }
+      auto *dest = stream.provided.at(index).Buffer + offset % block_size;
+      const size_t n = std::min(end - offset, block_size - offset % block_size);
+      std::copy_n(wire.data() + offset, n, dest);
+      chunks.push_back({static_cast<uint32_t>(n), dest});
+      offset += n;
+    }
+    stream.receive_buffers(chunks, offset == wire.size());
+  }
+  if (early) {
+    assert(delivered == 0);
+    QUIC_STREAM_EVENT closed{};
+    closed.Type = QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE;
+    stream.event(&closed);
+    request.receive(encode_subscribe_ok(7, {}, {}));
+  }
+  assert(subscription.get().track_alias == 7 && delivered == 3);
+}
+
 void subgroup_reserve_tests() {
   std::unique_ptr<Subscriber> session = Subscriber::connect({});
   setup();
@@ -859,6 +928,12 @@ int main() {
   object_delivery_timeout_options_tests();
   subgroup_object_timeout_tests();
   subgroup_reserve_tests();
+  owned_subgroup_test(256 * 1024, 200000, 144302, false);
+  for (bool early : {false, true}) {
+    owned_subgroup_test(256 * 1024, 16 * 1024, 144302, early);
+    owned_subgroup_test(17, 11, 13, early);
+    owned_subgroup_test(2, 5, 9, early);
+  }
   publisher_tests();
   setup_buffering_tests();
   edge_tests();
