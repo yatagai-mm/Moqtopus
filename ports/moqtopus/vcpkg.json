@@ -1,11 +1,14 @@
 {
   "name": "moqtopus",
-  "version": "0.0.7",
+  "version": "0.0.8",
   "description": "Media over QUIC Transport client API built on MsQuic",
   "homepage": "https://github.com/yatagai-mm/Moqtopus",
   "license": "MIT",
   "dependencies": [
-    "msquic",
+    {
+      "name": "msquic",
+      "version>=": "2.6.0"
+    },
     "spdlog",
     {
       "name": "vcpkg-cmake",
