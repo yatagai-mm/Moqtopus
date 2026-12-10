@@ -8,6 +8,7 @@
 #endif
 #include <msquic.h>
 
+#include <array>
 #include <cstdint>
 #include <list>
 #include <memory>
@@ -70,6 +71,7 @@ private:
   StreamContext(MsQuicTransportAdapter &adapter, HQUIC handle, bool unidirectional);
   static QUIC_STATUS QUIC_API stream_callback(HQUIC stream, void *context, QUIC_STREAM_EVENT *event);
 
+  std::shared_ptr<uint8_t[]> acquire_receive_storage(uint32_t length);
   bool provide_receive_buffer(uint64_t minimum);
   void consume_receive_buffers(uint64_t bytes, bool fin);
   struct ReceiveBlock {
@@ -77,6 +79,10 @@ private:
     uint32_t length;
     uint32_t remaining;
   };
+  // One slot can receive while the previous slot is being consumed.
+  struct ReceiveSlot;
+  std::array<std::shared_ptr<ReceiveSlot>, 2> receive_ring_{};
+  size_t next_receive_slot_ = 0;
   std::list<ReceiveBlock> receive_blocks_;
   uint64_t available_ = 0;
   uint32_t block_size_ = 0;

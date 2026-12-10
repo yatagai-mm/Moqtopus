@@ -139,6 +139,8 @@ Derive from [ObjectHandler][object-handler] and implement all three callbacks:
 
 For a subgroup received after session setup, a payload contained in one app-owned receive block can be delivered directly even if MsQuic reports it across multiple callbacks. If a payload spans blocks, Moqtopus assembles a contiguous view for `on_object()`. Properties follow the same rule independently of the payload.
 
+Each peer-initiated unidirectional stream recycles two on-demand receive blocks in rotation. A block becomes reusable once MsQuic has delivered all its bytes and the parser has released its last view. If both blocks are still in use or MsQuic requests a larger range, the stream supplies temporary storage.
+
 Callbacks can begin before the application retrieves the successful `subscribe()` future. Keep handler state ready before calling `subscribe()`. Receiving an object must not depend on having already stored the returned `Subscription`.
 
 [DeliveryKind][delivery-kind] distinguishes Subgroup streams and Datagrams. Although the shared enum includes `FetchStream`, this Subscriber currently aborts incoming FETCH streams. For wire-level object status meanings, see [MoQT draft-18, Section 11.2.1.1][draft-object-status].
