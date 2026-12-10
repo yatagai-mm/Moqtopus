@@ -19,6 +19,15 @@ public:
     if (!stream || mode_ == Mode::Done || session_.state_.phase >= SessionPhase::Closing)
       return;
     received_fin = received_fin || fin;
+    if (mode_ == Mode::Classify && stream->unidirectional() && pending_bytes_.empty() && count &&
+        session_.state_.phase == SessionPhase::Ready) {
+      const auto type = read_varint(chunks[0].data, chunks[0].size, 0);
+      if (type.status == DecodeStatus::Done && is_subgroup_stream_type(type.value) &&
+          session_.start_subgroup_receive(stream, chunks, count, received_fin)) {
+        mode_ = Mode::Done;
+        return;
+      }
+    }
     for (size_t index = 0; index < count; ++index) {
       if (mode_ == Mode::Padding) {
         if (!all_zero(chunks[index]))

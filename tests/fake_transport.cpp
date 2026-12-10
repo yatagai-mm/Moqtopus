@@ -6,12 +6,17 @@ Connection *connection = nullptr;
 
 void Stream::receive(const moq::ByteBuffer &bytes, bool fin) {
   QUIC_BUFFER buffer{static_cast<uint32_t>(bytes.size()), const_cast<uint8_t *>(bytes.data())};
+  receive_buffers({buffer}, fin);
+}
+
+void Stream::receive_buffers(const std::vector<QUIC_BUFFER> &chunks, bool fin) {
   QUIC_STREAM_EVENT received{};
   received.Type = QUIC_STREAM_EVENT_RECEIVE;
   received.RECEIVE.Flags = fin ? QUIC_RECEIVE_FLAG_FIN : QUIC_RECEIVE_FLAG_NONE;
-  received.RECEIVE.BufferCount = 1;
-  received.RECEIVE.Buffers = &buffer;
-  received.RECEIVE.TotalBufferLength = bytes.size();
+  received.RECEIVE.BufferCount = static_cast<uint32_t>(chunks.size());
+  received.RECEIVE.Buffers = chunks.data();
+  for (const auto &chunk : chunks)
+    received.RECEIVE.TotalBufferLength += chunk.Length;
   event(&received);
 }
 

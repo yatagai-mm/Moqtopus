@@ -49,6 +49,9 @@ public:
   // `prefix` holds bytes the cold-path gate already buffered ahead of the header.
   void start_subgroup_stream(const std::shared_ptr<StreamContext> &stream, ByteBuffer prefix, bool fin);
 
+  void start_subgroup_stream(const std::shared_ptr<StreamContext> &stream, const BytesView *chunks, size_t count,
+                             bool fin);
+
   UnknownAliasPolicy unknown_alias_policy() const { return config_.unknown_alias_policy; }
   size_t max_buffered_subgroup_bytes_per_stream() const { return config_.max_buffered_subgroup_bytes_per_stream; }
   void deliver(ReceiveRoute &route, const Object &object);

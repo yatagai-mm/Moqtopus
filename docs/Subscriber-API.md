@@ -137,6 +137,8 @@ Derive from [ObjectHandler][object-handler] and implement all three callbacks:
 
 `on_object()` runs synchronously on a transport callback thread. Its [BytesView][bytes-view] payload and properties expire when the callback returns. Use `object.payload.to_owned()` or `object.properties.to_owned()` to retain bytes. Keep callbacks short and do not wait for network-dependent futures inside them. Error notifications may also occur synchronously during local shutdown.
 
+For a subgroup received after session setup, a payload contained in one app-owned receive block can be delivered directly even if MsQuic reports it across multiple callbacks. If a payload spans blocks, Moqtopus assembles a contiguous view for `on_object()`. Properties follow the same rule independently of the payload.
+
 Callbacks can begin before the application retrieves the successful `subscribe()` future. Keep handler state ready before calling `subscribe()`. Receiving an object must not depend on having already stored the returned `Subscription`.
 
 [DeliveryKind][delivery-kind] distinguishes Subgroup streams and Datagrams. Although the shared enum includes `FetchStream`, this Subscriber currently aborts incoming FETCH streams. For wire-level object status meanings, see [MoQT draft-18, Section 11.2.1.1][draft-object-status].

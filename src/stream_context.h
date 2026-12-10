@@ -55,6 +55,8 @@ public:
 
   // Called inline during PEER_STREAM_STARTED, before any bytes are delivered.
   bool start_peer_receive();
+  // Only called during this stream's RECEIVE callback. A retained range may outlive it.
+  std::shared_ptr<const uint8_t[]> receive_owner(BytesView bytes) const;
   bool send(ByteBuffer bytes, bool fin = false);
   void abort_receive(uint64_t error_code);
   // Gracefully finish the send direction (FIN without payload).
@@ -71,7 +73,8 @@ private:
   bool provide_receive_buffer(uint64_t minimum);
   void consume_receive_buffers(uint64_t bytes, bool fin);
   struct ReceiveBlock {
-    std::unique_ptr<uint8_t[]> storage;
+    std::shared_ptr<uint8_t[]> storage;
+    uint32_t length;
     uint32_t remaining;
   };
   std::list<ReceiveBlock> receive_blocks_;

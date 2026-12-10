@@ -29,7 +29,7 @@ bool StreamContext::provide_receive_buffer(uint64_t minimum) {
   if (size <= std::numeric_limits<uint32_t>::max()) {
     try {
       const auto length = static_cast<uint32_t>(size);
-      receive_blocks_.push_back({std::unique_ptr<uint8_t[]>(new uint8_t[length]), length});
+      receive_blocks_.push_back({std::shared_ptr<uint8_t[]>(new uint8_t[length]), length, length});
       QUIC_BUFFER buffer{length, receive_blocks_.back().storage.get()};
       if (QUIC_SUCCEEDED(adapter_.api_->StreamProvideReceiveBuffers(handle_, 1, &buffer))) {
         available_ += length;
@@ -44,6 +44,16 @@ bool StreamContext::provide_receive_buffer(uint64_t minimum) {
   adapter_.api_->StreamShutdown(handle_, QUIC_STREAM_SHUTDOWN_FLAG_ABORT_RECEIVE | QUIC_STREAM_SHUTDOWN_FLAG_INLINE,
                                 static_cast<uint64_t>(StreamResetCode::InternalError));
   return false;
+}
+
+std::shared_ptr<const uint8_t[]> StreamContext::receive_owner(BytesView bytes) const {
+  const auto address = reinterpret_cast<uintptr_t>(bytes.data);
+  for (const auto &block : receive_blocks_) {
+    const auto base = reinterpret_cast<uintptr_t>(block.storage.get());
+    if (address >= base && address - base < block.length && bytes.size <= block.length - (address - base))
+      return block.storage;
+  }
+  return {};
 }
 
 void StreamContext::consume_receive_buffers(uint64_t bytes, bool fin) {
