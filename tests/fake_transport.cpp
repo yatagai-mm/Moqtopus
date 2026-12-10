@@ -25,8 +25,8 @@ Stream &Connection::peer_stream(bool unidirectional) {
 namespace moq {
 std::string quic_status_string(QUIC_STATUS) { return "fake transport failure"; }
 
-MsQuicTransportAdapter::MsQuicTransportAdapter(MsQuicClientConfig, Callbacks callbacks)
-    : callbacks_(std::move(callbacks)) {
+MsQuicTransportAdapter::MsQuicTransportAdapter(MsQuicClientConfig config, Callbacks callbacks)
+    : config_(std::move(config)), callbacks_(std::move(callbacks)) {
   static const QUIC_API_TABLE api = [] {
     QUIC_API_TABLE table{};
     table.StreamSend = [](HQUIC handle, const QUIC_BUFFER *buffers, uint32_t count, QUIC_SEND_FLAGS flags,
@@ -45,6 +45,13 @@ MsQuicTransportAdapter::MsQuicTransportAdapter(MsQuicClientConfig, Callbacks cal
     };
     table.StreamShutdown = [](HQUIC handle, QUIC_STREAM_SHUTDOWN_FLAGS flags, QUIC_UINT62 code) -> QUIC_STATUS {
       reinterpret_cast<fake::Stream *>(handle)->shutdowns.emplace_back(flags, code);
+      return QUIC_STATUS_SUCCESS;
+    };
+    table.StreamProvideReceiveBuffers = [](HQUIC handle, uint32_t count, const QUIC_BUFFER *buffers) -> QUIC_STATUS {
+      auto &stream = *reinterpret_cast<fake::Stream *>(handle);
+      if (stream.fail_provide)
+        return QUIC_STATUS_OUT_OF_MEMORY;
+      stream.provided.insert(stream.provided.end(), buffers, buffers + count);
       return QUIC_STATUS_SUCCESS;
     };
     table.StreamClose = [](HQUIC) {};

@@ -73,7 +73,21 @@ static QUIC_ADDR resolve_remote_address(const std::string &host, uint16_t port) 
 
 MsQuicTransportAdapter::MsQuicTransportAdapter(MsQuicClientConfig config, Callbacks callbacks)
     : config_(std::move(config)), callbacks_(std::move(callbacks)) {
+  const uint32_t window = config_.unidirectional_stream_receive_window;
+  if (window < 4096 || (window & (window - 1)) != 0)
+    throw std::invalid_argument("unidirectional_stream_receive_window must be a power of two of at least 4096 bytes");
+  if (!config_.stream_receive_buffer_size)
+    throw std::invalid_argument("stream_receive_buffer_size must be positive");
+
   throw_if_failed(MsQuicOpen2(&api_), "MsQuicOpen2");
+  // Older v2 libraries can return a shorter API table. Check before reading preview entries.
+  uint32_t version[4]{};
+  uint32_t length = sizeof(version);
+  if (QUIC_FAILED(api_->GetParam(nullptr, QUIC_PARAM_GLOBAL_LIBRARY_VERSION, &length, version)) ||
+      version[0] != 2 || version[1] < 6 || !api_->StreamProvideReceiveBuffers) {
+    MsQuicClose(api_);
+    throw std::runtime_error("Moqtopus requires MsQuic 2.6 or later with app-owned receive buffers");
+  }
 
   QUIC_REGISTRATION_CONFIG registration_config{};
   registration_config.AppName = "moqtopus";
@@ -91,6 +105,8 @@ MsQuicTransportAdapter::MsQuicTransportAdapter(MsQuicClientConfig config, Callba
   settings.IsSet.PeerBidiStreamCount = TRUE;
   settings.PeerUnidiStreamCount = config_.peer_unidirectional_stream_count;
   settings.IsSet.PeerUnidiStreamCount = TRUE;
+  settings.StreamRecvWindowUnidiDefault = window;
+  settings.IsSet.StreamRecvWindowUnidiDefault = TRUE;
   if (config_.connection_receive_window) {
     settings.ConnFlowControlWindow = *config_.connection_receive_window;
     settings.IsSet.ConnFlowControlWindow = TRUE;
@@ -229,7 +245,8 @@ QUIC_STATUS QUIC_API MsQuicTransportAdapter::connection_callback(HQUIC, void *co
       std::lock_guard<std::mutex> lock(self->streams_mutex_);
       self->streams_.emplace(stream.get(), stream);
     }
-    self->callbacks_.peer_stream_started(stream);
+    if (stream->start_peer_receive())
+      self->callbacks_.peer_stream_started(stream);
     break;
   }
   case QUIC_CONNECTION_EVENT_DATAGRAM_RECEIVED:

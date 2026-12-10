@@ -4,12 +4,64 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <limits>
+#include <new>
 #include <utility>
 #include <vector>
 
 namespace moq {
 StreamContext::StreamContext(MsQuicTransportAdapter &adapter, HQUIC handle, bool unidirectional)
     : adapter_(adapter), handle_(handle), unidirectional_(unidirectional) {}
+
+bool StreamContext::start_peer_receive() {
+  if (!unidirectional_)
+    return true;
+  // Supplying more than the initial credit would enlarge the advertised window.
+  block_size_ = std::min(adapter_.config_.stream_receive_buffer_size,
+                         adapter_.config_.unidirectional_stream_receive_window);
+  return provide_receive_buffer(block_size_);
+}
+
+bool StreamContext::provide_receive_buffer(uint64_t minimum) {
+  // An out-of-order frame may require more space than one preferred block.
+  const uint64_t size = std::max<uint64_t>(minimum, block_size_);
+  if (size <= std::numeric_limits<uint32_t>::max()) {
+    try {
+      const auto length = static_cast<uint32_t>(size);
+      receive_blocks_.push_back({std::unique_ptr<uint8_t[]>(new uint8_t[length]), length});
+      QUIC_BUFFER buffer{length, receive_blocks_.back().storage.get()};
+      if (QUIC_SUCCEEDED(adapter_.api_->StreamProvideReceiveBuffers(handle_, 1, &buffer))) {
+        available_ += length;
+        return true;
+      }
+      receive_blocks_.pop_back();
+    } catch (const std::bad_alloc &) {
+      // The buffer-needed callback cannot defer recovery to another thread.
+    }
+  }
+  spdlog::error("Cannot provide {} receive bytes for stream {}", size, id_);
+  adapter_.api_->StreamShutdown(handle_, QUIC_STREAM_SHUTDOWN_FLAG_ABORT_RECEIVE | QUIC_STREAM_SHUTDOWN_FLAG_INLINE,
+                                static_cast<uint64_t>(StreamResetCode::InternalError));
+  return false;
+}
+
+void StreamContext::consume_receive_buffers(uint64_t bytes, bool fin) {
+  // The sink has returned and we synchronously accept the entire indication.
+  // MsQuic can split or coalesce blocks, so retire them by byte count.
+  available_ -= bytes;
+  while (bytes) {
+    auto &front = receive_blocks_.front();
+    if (bytes < front.remaining) {
+      front.remaining -= static_cast<uint32_t>(bytes);
+      break;
+    }
+    bytes -= front.remaining;
+    receive_blocks_.pop_front();
+  }
+  if (!fin && available_ <= block_size_ / 4)
+    provide_receive_buffer(block_size_);
+}
 
 bool StreamContext::send(ByteBuffer bytes, bool fin) {
   if (!handle_) {
@@ -59,9 +111,6 @@ QUIC_STATUS QUIC_API StreamContext::stream_callback(HQUIC stream, void *context,
   case QUIC_STREAM_EVENT_RECEIVE: {
     const bool fin = (event->RECEIVE.Flags & QUIC_RECEIVE_FLAG_FIN) != 0;
     SPDLOG_TRACE("Stream {} received {} bytes fin={}", self->id(), event->RECEIVE.TotalBufferLength, fin);
-    if (!sink) {
-      break;
-    }
     BytesView stack_chunks[4];
     std::vector<BytesView> spill;
     const uint32_t count = event->RECEIVE.BufferCount;
@@ -73,9 +122,15 @@ QUIC_STATUS QUIC_API StreamContext::stream_callback(HQUIC stream, void *context,
     for (uint32_t index = 0; index < count; ++index) {
       chunks[index] = BytesView{event->RECEIVE.Buffers[index].Buffer, event->RECEIVE.Buffers[index].Length};
     }
-    sink->on_receive(chunks, count, fin);
+    if (sink)
+      sink->on_receive(chunks, count, fin);
+    if (self->block_size_)
+      self->consume_receive_buffers(event->RECEIVE.TotalBufferLength, fin);
     break;
   }
+  case QUIC_STREAM_EVENT_RECEIVE_BUFFER_NEEDED:
+    self->provide_receive_buffer(event->RECEIVE_BUFFER_NEEDED.BufferLengthNeeded);
+    break;
   case QUIC_STREAM_EVENT_PEER_SEND_SHUTDOWN:
     if (sink) {
       sink->on_receive(nullptr, 0, true);
@@ -99,6 +154,7 @@ QUIC_STATUS QUIC_API StreamContext::stream_callback(HQUIC stream, void *context,
       self->adapter_.api_->StreamClose(stream);
       self->handle_ = nullptr;
     }
+    self->receive_blocks_.clear();
     self->sink_.reset(); // break the StreamContext <-> sink ownership cycle
     if (sink) {
       sink->on_stream_closed();

@@ -94,6 +94,23 @@ Destroy the returned `std::unique_ptr` from the application thread, after your c
 
 [MsQuicClientConfig][client-config] requires `host` and `port`. Defaults are `path = "/"`, an idle timeout of 30 seconds, and `disable_certificate_validation = true`. An empty `authority` uses `host:port`. The ALPN is fixed to `moqt-18`.
 
+Both clients accept the following receive settings in bytes. Each peer-initiated
+unidirectional stream (including SETUP and Subgroup streams) gets its own initial
+flow control window and its own application-owned receive storage.
+
+```cpp
+moq::MsQuicClientConfig config;
+config.unidirectional_stream_receive_window = 2 * 1024 * 1024; // default
+config.stream_receive_buffer_size = 2 * 1024 * 1024;           // default
+```
+
+The window must be a power of two of at least 4 KiB. The preferred block size
+must be positive and is capped at the initial window. Moqtopus supplies a new
+block when at most a quarter of a block remains. MsQuic can request a larger
+block inline for out-of-order data. Consumed blocks are released after synchronous
+delivery. The block size does not limit Object size. Bidirectional streams retain
+MsQuic defaults. The optional `connection_receive_window` controls aggregate credit.
+
 [SubscriberConfig][subscriber-config] controls data received before its Track Alias has been associated with a subscription. Its [UnknownAliasPolicy][alias-policy] is a Moqtopus option:
 
 | Policy | Behavior |

@@ -2,9 +2,14 @@
 
 #include "moq/types.h"
 
+// StreamProvideReceiveBuffers is a preview API in MsQuic 2.6.
+#ifndef QUIC_API_ENABLE_PREVIEW_FEATURES
+#define QUIC_API_ENABLE_PREVIEW_FEATURES
+#endif
 #include <msquic.h>
 
 #include <cstdint>
+#include <list>
 #include <memory>
 
 namespace moq {
@@ -48,6 +53,8 @@ public:
   // role-specific handler such as SubgroupReceiver or Publisher::SubscriptionRequest.
   void set_sink(std::shared_ptr<StreamSink> sink) { sink_ = std::move(sink); }
 
+  // Called inline during PEER_STREAM_STARTED, before any bytes are delivered.
+  bool start_peer_receive();
   bool send(ByteBuffer bytes, bool fin = false);
   void abort_receive(uint64_t error_code);
   // Gracefully finish the send direction (FIN without payload).
@@ -60,6 +67,16 @@ private:
 
   StreamContext(MsQuicTransportAdapter &adapter, HQUIC handle, bool unidirectional);
   static QUIC_STATUS QUIC_API stream_callback(HQUIC stream, void *context, QUIC_STREAM_EVENT *event);
+
+  bool provide_receive_buffer(uint64_t minimum);
+  void consume_receive_buffers(uint64_t bytes, bool fin);
+  struct ReceiveBlock {
+    std::unique_ptr<uint8_t[]> storage;
+    uint32_t remaining;
+  };
+  std::list<ReceiveBlock> receive_blocks_;
+  uint64_t available_ = 0;
+  uint32_t block_size_ = 0;
 
   MsQuicTransportAdapter &adapter_;
   HQUIC handle_ = nullptr;

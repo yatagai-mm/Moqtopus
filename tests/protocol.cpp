@@ -3,6 +3,7 @@
 #include "moq/codec.h"
 #include "moq/publisher_session.h"
 #include "moq/subscriber_session.h"
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <limits>
@@ -26,6 +27,74 @@ void fragmented(fake::Stream &stream, const ByteBuffer &bytes, bool fin = false)
     stream.receive({bytes[i]}, fin && i + 1 == bytes.size());
 }
 void setup() { fragmented(fake::connection->peer_stream(true), encode_setup("relay", "/")); }
+
+void receive_buffer_tests() {
+  MsQuicClientConfig config;
+  assert(config.unidirectional_stream_receive_window == 2 * 1024 * 1024);
+  assert(config.stream_receive_buffer_size == 2 * 1024 * 1024);
+  {
+    MsQuicTransportAdapter adapter(config, {});
+    auto uni = adapter.open_stream(true);
+    assert(uni->start_peer_receive());
+    const auto &provided = fake::connection->streams.back()->provided;
+    assert(provided.size() == 1 && provided.front().Length == 2 * 1024 * 1024);
+    auto bidi = adapter.open_stream(false);
+    assert(bidi->start_peer_receive());
+    assert(fake::connection->streams.back()->provided.empty());
+  }
+
+  config.unidirectional_stream_receive_window = 65536;
+  config.stream_receive_buffer_size = 16384;
+  MsQuicTransportAdapter adapter(config, {});
+  auto uni = adapter.open_stream(true);
+  auto &stream = *fake::connection->streams.back();
+  assert(uni->start_peer_receive());
+  assert(stream.provided.size() == 1 && stream.provided[0].Length == 16384);
+  struct Sink : StreamSink {
+    ByteBuffer bytes;
+    void on_receive(const BytesView *chunks, size_t count, bool) override {
+      for (size_t i = 0; i < count; ++i)
+        bytes.insert(bytes.end(), chunks[i].begin(), chunks[i].end());
+    }
+  };
+  auto sink = std::make_shared<Sink>();
+  uni->set_sink(sink);
+  auto receive = [&](std::vector<QUIC_BUFFER> chunks, bool fin) {
+    QUIC_STREAM_EVENT event{};
+    event.Type = QUIC_STREAM_EVENT_RECEIVE;
+    event.RECEIVE.Buffers = chunks.data();
+    event.RECEIVE.BufferCount = static_cast<uint32_t>(chunks.size());
+    event.RECEIVE.Flags = fin ? QUIC_RECEIVE_FLAG_FIN : QUIC_RECEIVE_FLAG_NONE;
+    for (auto &chunk : chunks)
+      event.RECEIVE.TotalBufferLength += chunk.Length;
+    stream.event(&event);
+  };
+  uint8_t *first = stream.provided.front().Buffer;
+  std::fill_n(first, 16384, 11);
+  receive({{12288, first}}, false);
+  assert(stream.provided.size() == 2);
+  uint8_t *second = stream.provided.back().Buffer;
+  std::fill_n(second, 16384, 22);
+  receive({{4096, first + 12288}, {16384, second}}, true);
+  assert(stream.provided.size() == 2); // No extra allocation on FIN.
+  ByteBuffer expected(16384, 11);
+  expected.resize(32768, 22);
+  assert(sink->bytes == expected);
+
+  auto other = adapter.open_stream(true);
+  auto &blocked = *fake::connection->streams.back();
+  assert(other->start_peer_receive());
+  QUIC_STREAM_EVENT needed{};
+  needed.Type = QUIC_STREAM_EVENT_RECEIVE_BUFFER_NEEDED;
+  needed.RECEIVE_BUFFER_NEEDED.BufferLengthNeeded = 32768;
+  blocked.event(&needed);
+  assert(blocked.provided.size() == 2 && blocked.provided.back().Length >= 32768);
+  blocked.fail_provide = true;
+  blocked.event(&needed);
+  assert(blocked.shutdowns.size() == 1);
+  assert(blocked.shutdowns.front().first ==
+         (QUIC_STREAM_SHUTDOWN_FLAG_ABORT_RECEIVE | QUIC_STREAM_SHUTDOWN_FLAG_INLINE));
+}
 
 void codec_tests() {
   for (const uint64_t type : {0x10, 0x15, 0x18, 0x1d, 0x30, 0x35, 0x38, 0x3d,
@@ -782,6 +851,7 @@ void lifetime_tests() {
 }
 
 int main() {
+  receive_buffer_tests();
   codec_tests();
   subscriber_tests();
   fragmented_payload_tests();
